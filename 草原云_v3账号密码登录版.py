@@ -17,6 +17,15 @@
     必须再调用 /api/aoslottery/ac_sub 抽奖，金币才真正到账。本脚本已补上这一步。
   * 抽奖活动 id: baae103051104c234c7408「阅读得金币第八期正式版」(activity_id=10305110)
 
+★ 抽奖实测铁律（2026-12-09 真实账号验证，务必遵守）：
+  1. device_token 必须 == 最初请求 /api/aosbase/_auth_dt 时的 Access-Api-Dt 头值，
+     服务端在 _auth_dt 时登记该设备，ac_sub 涉及资金会校验，不一致则失败。
+  2. 抽奖必须带【滑块换来的有效 afs_tokenid】。实测：传空 tokenid 时，服务端
+     照样扣券但金币不到账（code=1000/1007）——等于白扔券。绝不传空 tokenid 去试。
+  3. 一枚 tokenid 可抽多次（抓包一枚抽 2 次），task_done 与 ac_sub 共用同一枚。
+  4. 抽奖失败时不要重试换 token（会触发 code=110110 限流），留给下一轮补抽。
+  5. 任务打卡完成 != 抽奖券领完；失败累积的券用 claim_leftover_lottery 补抽。
+
 环境变量：
   CYY               登陆账号，格式 "手机号#密码"，多个账号用 & 或换行分隔
   CYY_READ_SECONDS  阅读秒数，支持区间如 20,30 表示随机20-30秒，默认 3
@@ -822,55 +831,33 @@ def lottery_draw_retry(
     tokenid: str,
     device_token: str,
 ) -> Tuple[bool, int, str]:
-    """带重试的抽奖，返回 (是否成功, 金币, 奖品文案)。
+    """抽奖，返回 (是否成功, 金币, 奖品文案)。
 
-    根因（第 8 期实测）：ac_sub 涉及资金，会严格校验 device_token 必须是
-    _auth_dt 请求头登记过的设备 ID；task_done/lottery_times 不校验，故它们
-    成功而 ac_sub 返回 code=1000「请求失败」。已将 device_token 与 _auth_dt
-    的 device_id 统一，正常第一次即可成功。
-
-    重试采用惰性策略：先直接用原 tokenid（成功率最高、零额外请求），失败才
-    尝试空 tokenid / 换 token+滑块，避免无脑刷新 token 触发 code=110110 限流。
+    ★实测铁律（2026-12-09，真实账号验证）：
+      - 带【有效 tokenid】+ 有券 -> 正常中奖到账；
+      - 带【空 tokenid】+ 有券 -> 服务端仍会扣掉一张券，但返回 code=1007/1000
+        且【金币不到账】。所以绝不能用空 tokenid 去「试」——那是在白扔券。
+      - 无券时无论 tokenid 都返回 1007 none times。
+    因此这里只传调用方给的有效 tokenid，一次成功即返回；失败不重试、不传空，
+    把券留给下一轮（补抽逻辑会按 all_remain 重新尝试）。
     """
-    def _try(label: str, h: Dict[str, str], tid: str) -> Tuple[bool, int, str]:
-        try:
-            resp = lottery_draw(account, h, lottery_id, tid, device_token)
-        except Exception as exc:
-            _print(f"     [warn] {label}抽奖异常: {exc}")
-            return False, 0, ""
-        code = resp.get("code")
-        if code in ("0", 0):
-            g, gt = parse_prize_gold(resp)
-            _print(f"     [OK] {label}抽奖成功: {gt or '-'} 金币+{g}")
-            return True, g, gt
-        _print(f"     [warn] {label}抽奖失败: code={code} msg={resp.get('msg')} "
-               f"data={json_preview(resp.get('data'), 160)}")
-        return False, 0, ""
-
-    # 1) 首选：原 tokenid（device_token 已修正，此处应直接成功），零额外请求
-    ok, g, gt = _try("原tokenid", headers, tokenid)
-    if ok:
-        return True, g, gt
-
-    # 2) 抽奖活动 verif_code=0，部分时段要求空 tokenid
-    ok, g, gt = _try("空tokenid", headers, "")
-    if ok:
-        return True, g, gt
-
-    # 3) 最后才换 token + 新滑块（最重，可能触发限流；前两步都失败才走）
     try:
-        at3, uid3 = appuser_init(account, app_user_token)
-        h3 = iyunxh_headers(at3, uid3, access_api_dt)
-        tid3 = solve_captcha(account, h3, pass_referer)
-        if tid3:
-            ok, g, gt = _try("新token新滑块", h3, tid3)
-            if ok:
-                return True, g, gt
-            ok, g, gt = _try("新token空tokenid", h3, "")
-            if ok:
-                return True, g, gt
+        resp = lottery_draw(account, headers, lottery_id, tokenid, device_token)
     except Exception as exc:
-        _print(f"     [warn] 新token+滑块失败: {exc}")
+        _print(f"     [warn] 抽奖异常: {exc}")
+        return False, 0, ""
+    code = resp.get("code")
+    if code in ("0", 0):
+        g, gt = parse_prize_gold(resp)
+        _print(f"     [OK] 抽奖成功: {gt or '-'} 金币+{g}")
+        return True, g, gt
+    msg = resp.get("msg")
+    # 明确提示：券可能被吞，让用户知道这不是「没券」就是「tokenid 失效」
+    hint = ""
+    if str(msg) in ("etl", "") or str(code) == "1000":
+        hint = "（该券可能已被扣除但未到账，下次会重新尝试）"
+    _print(f"     [warn] 抽奖失败: code={code} msg={msg} "
+           f"data={json_preview(resp.get('data'), 160)} {hint}")
     return False, 0, ""
 
 
