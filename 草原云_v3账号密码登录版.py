@@ -1304,6 +1304,81 @@ def _gold_from_prize(goods_title: Any, value: Any = "") -> int:
         return 0
 
 
+def claim_leftover_lottery(
+    account: str,
+    app_user_token: str,
+    access_api_dt: str,
+    headers: Dict[str, str],
+    pass_referer: str,
+    device_token: str,
+) -> Tuple[int, int]:
+    """补抽历史累积的抽奖券。
+
+    第八期机制：task_done 只发「抽奖券」，金币要 ac_sub 抽了才到账。
+    若之前因故（如 device_token 未登记）抽奖失败，券会累积在 all_remain，
+    且任务已被标记完成、不会再次触发 task_done。这里独立查剩余次数并抽完。
+
+    返回 (补抽成功张数, 获得金币)。CYY_NO_LOTTERY=1 时跳过。
+    """
+    if CYY_NO_LOTTERY:
+        _print("⏭️ [补抽] 已配置 CYY_NO_LOTTERY=1，跳过补抽")
+        return 0, 0
+
+    lottery_id = CYY_LOTTERY_ID
+    try:
+        times = lottery_times(account, headers, lottery_id)
+    except Exception as exc:
+        _print(f"⚠️ [补抽] 查询剩余次数异常: {exc}")
+        return 0, 0
+    if times.get("code") not in ("0", 0):
+        _print(f"⚠️ [补抽] 查询剩余次数失败: {times.get('msg') or json_preview(times, 200)}")
+        return 0, 0
+
+    td = safe_data(times)
+    remain = int(td.get("all_remain") or 0)
+    if remain <= 0:
+        _print("🎁 [补抽] 无剩余抽奖券")
+        return 0, 0
+
+    _print(f"🎁 [补抽] 发现 {remain} 张未领取的抽奖券，开始补抽 ...")
+
+    # 补抽只做一次滑块，tokenid 供所有券复用（抓包即一枚 tokenid 抽多次）
+    tokenid = ""
+    try:
+        at, uid = appuser_init(account, app_user_token)
+        fresh = iyunxh_headers(at, uid, access_api_dt)
+        tokenid = solve_captcha(account, fresh, pass_referer)
+        headers = fresh  # 用同一会话的 headers 抽，最贴近抓包
+    except Exception as exc:
+        _print(f"⚠️ [补抽] 刷新 token/滑块失败: {exc}")
+
+    ok_count = 0
+    total_gold = 0
+    # 多抽几轮：每轮按当前 all_remain 抽，防止单次请求失败导致漏抽
+    for round_no in range(1, 4):
+        try:
+            t = lottery_times(account, headers, lottery_id)
+            cur = int(safe_data(t).get("all_remain") or 0) if t.get("code") in ("0", 0) else 0
+        except Exception:
+            cur = 0
+        if cur <= 0:
+            break
+        _print(f"   [补抽] 第{round_no}轮: 剩余 {cur} 张")
+        for n in range(cur):
+            ok, g, gt = lottery_draw_retry(
+                account, headers, app_user_token, access_api_dt,
+                pass_referer, lottery_id, tokenid, device_token)
+            if ok:
+                ok_count += 1
+                total_gold += g
+                _print(f"   [OK] 补抽第{n+1}张: {gt or '-'} 金币+{g}")
+            else:
+                _print(f"   [x] 补抽第{n+1}张失败")
+
+    _print(f"🎁 [补抽] 完成: 成功 {ok_count} 张, 获得金币 {total_gold}")
+    return ok_count, total_gold
+
+
 def do_tasks(
     account: str,
     app_user_token: str,
@@ -1352,8 +1427,11 @@ def do_tasks(
     undone = [t for t in tasks if not t.get("user_done")]
     _print(f"📋 [任务] 共 {len(tasks)} 个任务, 未完成 {len(undone)} 个")
     if not undone:
-        _print("✅ [任务] 今日任务已全部完成, 收工")
-        return "今日任务已全部完成"
+        _print("✅ [任务] 今日任务打卡已全部完成")
+        # 任务打卡完成 != 抽奖券领完：之前失败累积的券这里补抽
+        got_n, got_gold = claim_leftover_lottery(
+            account, app_user_token, access_api_dt, headers, pass_referer, device_token)
+        return f"今日任务已全部完成, 补抽 {got_n} 张券/金币+{got_gold}"
 
     limit = CYY_MAX_TASKS or len(undone)
     done_count = 0
@@ -1507,7 +1585,14 @@ def do_tasks(
         except Exception as exc:
             _print(f"   复核失败(可忽略): {exc}")
 
-    return f"完成 {done_count} 个任务, 抽奖获得金币 {total_gold}"
+    # 补抽历史遗留券（之前抽奖失败累积的），任务里已抽过的不重复
+    got_n, got_gold = claim_leftover_lottery(
+        account, app_user_token, access_api_dt, headers, pass_referer, device_token)
+    if got_n:
+        total_gold += got_gold
+        _print(f"🎁 [补抽] 额外补抽 {got_n} 张券, 金币+{got_gold}")
+
+    return f"完成 {done_count} 个任务, 抽奖/补抽共获得金币 {total_gold}"
 
 
 # ── 主流程 ──
