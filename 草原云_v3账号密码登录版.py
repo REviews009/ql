@@ -565,9 +565,13 @@ def make_signature() -> str:
     return f"{CYY_APP_ID};{nonce};{ts};{sig}"
 
 
-def fetch_device_dt(account: str) -> str:
+def fetch_device_dt(account: str, device_id: str = "") -> str:
     _print("📱 [设备] 获取设备令牌 Access-Api-Dt")
-    device_id = str(int(time.time() * 1000)) + str(random.randint(10 ** 8, 10 ** 9 - 1))[:9]
+    # 抓包证据：device_token 必须等于 _auth_dt 请求头里的 access-api-dt（同一枚）。
+    # ac_sub 涉及资金会严格校验 device_token 是否为已登记设备，task_done 宽松。
+    # 因此这里不再单独随机，而是沿用调用方传入的 device_token 作为 device_id。
+    if not device_id:
+        device_id = gen_device_token()
     response = requests.get(
         DEVICE_DT_URL,
         headers={
@@ -820,41 +824,20 @@ def lottery_draw_retry(
 ) -> Tuple[bool, int, str]:
     """带重试的抽奖，返回 (是否成功, 金币, 奖品文案)。
 
-    第 8 期实测发现：task_done 用过的 tokenid 再去 ac_sub 会返回「请求失败」。
-    抓包里 task_done/ac_sub 全程共用同一枚 tokenid 且能成功，是因为抓包没有
-    逐任务刷新 access-token；脚本逐任务刷新后 tokenid 与抽奖会话绑定失效。
-    这里依次尝试：原 tokenid -> 同 token 重新滑块 -> 全新 token+滑块。
+    根因（第 8 期实测）：ac_sub 涉及资金，会严格校验 device_token 必须是
+    _auth_dt 请求头登记过的设备 ID；task_done/lottery_times 不校验，故它们
+    成功而 ac_sub 返回 code=1000「请求失败」。已将 device_token 与 _auth_dt
+    的 device_id 统一，正常第一次即可成功。
+
+    重试采用惰性策略：先直接用原 tokenid（成功率最高、零额外请求），失败才
+    尝试空 tokenid / 换 token+滑块，避免无脑刷新 token 触发 code=110110 限流。
     """
-    # 候选 (标签, headers, tokenid)
-    # 抽奖活动本身 rule.prevent_cheat.verif_code=0（不需要验证码），
-    # 但抓包仍复用阅读活动的 tokenid；不同账号/时段要求可能不同，全部试一遍。
-    attempts: List[Tuple[str, Dict[str, str], str]] = [
-        ("空tokenid", headers, ""),
-        ("原tokenid", headers, tokenid),
-    ]
-
-    # 候选：全新 access-token + 新滑块（最贴近「滑块与抽奖同一会话」）
-    try:
-        at3, uid3 = appuser_init(account, app_user_token)
-        h3 = iyunxh_headers(at3, uid3, access_api_dt)
-        tid3 = solve_captcha(account, h3, pass_referer)
-        if tid3:
-            attempts.append(("新token新滑块", h3, tid3))
-            attempts.append(("新token空tokenid", h3, ""))
-    except Exception as exc:
-        _print(f"     [warn] 新token+滑块失败: {exc}")
-
-    seen = set()
-    for label, h, tid in attempts:
-        key = (id(h), tid)
-        if key in seen:
-            continue
-        seen.add(key)
+    def _try(label: str, h: Dict[str, str], tid: str) -> Tuple[bool, int, str]:
         try:
             resp = lottery_draw(account, h, lottery_id, tid, device_token)
         except Exception as exc:
             _print(f"     [warn] {label}抽奖异常: {exc}")
-            continue
+            return False, 0, ""
         code = resp.get("code")
         if code in ("0", 0):
             g, gt = parse_prize_gold(resp)
@@ -862,6 +845,32 @@ def lottery_draw_retry(
             return True, g, gt
         _print(f"     [warn] {label}抽奖失败: code={code} msg={resp.get('msg')} "
                f"data={json_preview(resp.get('data'), 160)}")
+        return False, 0, ""
+
+    # 1) 首选：原 tokenid（device_token 已修正，此处应直接成功），零额外请求
+    ok, g, gt = _try("原tokenid", headers, tokenid)
+    if ok:
+        return True, g, gt
+
+    # 2) 抽奖活动 verif_code=0，部分时段要求空 tokenid
+    ok, g, gt = _try("空tokenid", headers, "")
+    if ok:
+        return True, g, gt
+
+    # 3) 最后才换 token + 新滑块（最重，可能触发限流；前两步都失败才走）
+    try:
+        at3, uid3 = appuser_init(account, app_user_token)
+        h3 = iyunxh_headers(at3, uid3, access_api_dt)
+        tid3 = solve_captcha(account, h3, pass_referer)
+        if tid3:
+            ok, g, gt = _try("新token新滑块", h3, tid3)
+            if ok:
+                return True, g, gt
+            ok, g, gt = _try("新token空tokenid", h3, "")
+            if ok:
+                return True, g, gt
+    except Exception as exc:
+        _print(f"     [warn] 新token+滑块失败: {exc}")
     return False, 0, ""
 
 
@@ -1532,10 +1541,10 @@ def run_account(index: int, total: int, account_str: str) -> Dict[str, Any]:
 
     result["token"] = mask(token)
     member_id = extract_member_id(raw_login)
-    device_token = gen_device_token()  # 每个账号一个 device_token，全程复用
+    device_token = gen_device_token()  # 每账号一枚，作为 _auth_dt 的 device_id 并全程复用（与抓包一致）
 
     try:
-        access_api_dt = fetch_device_dt(account)
+        access_api_dt = fetch_device_dt(account, device_token)
         access_token, user_id = appuser_init(account, token)
         headers = iyunxh_headers(access_token, user_id, access_api_dt)
 
