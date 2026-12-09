@@ -665,6 +665,10 @@ def iyunxh_headers(
         "Access-Api-Dt": access_api_dt,
         "Origin": CYY_H5_DOMAIN,
         "Referer": CYY_H5_DOMAIN + "/",
+        # 抓包里 ya.iyunxh.com 所有请求都带 UA / Accept-Language，抽奖风控可能校验
+        "User-Agent": CYY_USER_AGENT,
+        "Accept": "*/*",
+        "Accept-Language": "zh-CN,zh-Hans;q=0.9",
     }
 
 
@@ -794,6 +798,71 @@ def lottery_draw(
         "latitude": 0,
         "device_token": device_token,
     })
+
+
+def parse_prize_gold(resp: Dict[str, Any]) -> Tuple[int, str]:
+    """从抽奖响应里解析 (金币数, 奖品文案)。"""
+    data = safe_data(resp)
+    gt = data.get("goods_title") or data.get("title") or ""
+    g = _gold_from_prize(gt, data.get("value"))
+    return g, gt
+
+
+def lottery_draw_retry(
+    account: str,
+    headers: Dict[str, str],
+    app_user_token: str,
+    access_api_dt: str,
+    pass_referer: str,
+    lottery_id: str,
+    tokenid: str,
+    device_token: str,
+) -> Tuple[bool, int, str]:
+    """带重试的抽奖，返回 (是否成功, 金币, 奖品文案)。
+
+    第 8 期实测发现：task_done 用过的 tokenid 再去 ac_sub 会返回「请求失败」。
+    抓包里 task_done/ac_sub 全程共用同一枚 tokenid 且能成功，是因为抓包没有
+    逐任务刷新 access-token；脚本逐任务刷新后 tokenid 与抽奖会话绑定失效。
+    这里依次尝试：原 tokenid -> 同 token 重新滑块 -> 全新 token+滑块。
+    """
+    # 候选 (标签, headers, tokenid)
+    # 抽奖活动本身 rule.prevent_cheat.verif_code=0（不需要验证码），
+    # 但抓包仍复用阅读活动的 tokenid；不同账号/时段要求可能不同，全部试一遍。
+    attempts: List[Tuple[str, Dict[str, str], str]] = [
+        ("空tokenid", headers, ""),
+        ("原tokenid", headers, tokenid),
+    ]
+
+    # 候选：全新 access-token + 新滑块（最贴近「滑块与抽奖同一会话」）
+    try:
+        at3, uid3 = appuser_init(account, app_user_token)
+        h3 = iyunxh_headers(at3, uid3, access_api_dt)
+        tid3 = solve_captcha(account, h3, pass_referer)
+        if tid3:
+            attempts.append(("新token新滑块", h3, tid3))
+            attempts.append(("新token空tokenid", h3, ""))
+    except Exception as exc:
+        _print(f"     [warn] 新token+滑块失败: {exc}")
+
+    seen = set()
+    for label, h, tid in attempts:
+        key = (id(h), tid)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            resp = lottery_draw(account, h, lottery_id, tid, device_token)
+        except Exception as exc:
+            _print(f"     [warn] {label}抽奖异常: {exc}")
+            continue
+        code = resp.get("code")
+        if code in ("0", 0):
+            g, gt = parse_prize_gold(resp)
+            _print(f"     [OK] {label}抽奖成功: {gt or '-'} 金币+{g}")
+            return True, g, gt
+        _print(f"     [warn] {label}抽奖失败: code={code} msg={resp.get('msg')} "
+               f"data={json_preview(resp.get('data'), 160)}")
+    return False, 0, ""
 
 
 def add_foot_print(
@@ -1378,21 +1447,15 @@ def do_tasks(
                     except Exception as exc:
                         _print(f"     抽奖次数查询失败(可忽略): {exc}")
                     for n in range(int(lottery_num)):
-                        try:
-                            draw_resp = lottery_draw(
-                                account, fresh_headers, lottery_id, tokenid, device_token)
-                            draw_data = safe_data(draw_resp)
-                            if draw_resp.get("code") in ("0", 0):
-                                gt = draw_data.get("goods_title") or draw_data.get("title") or ""
-                                g = _gold_from_prize(gt, draw_data.get("value"))
-                                task_gold += g
-                                reward_desc = gt or reward_desc
-                                _print(f"     [OK] 第{n+1}次抽奖: {gt or '-'} 金币+{g}")
-                            else:
-                                _print(f"     第{n+1}次抽奖失败: "
-                                       f"{draw_resp.get('msg') or json_preview(draw_resp, 200)}")
-                        except Exception as exc:
-                            _print(f"     第{n+1}次抽奖异常: {exc}")
+                        ok, g, gt = lottery_draw_retry(
+                            account, fresh_headers, app_user_token, access_api_dt,
+                            pass_referer, lottery_id, tokenid, device_token)
+                        if ok:
+                            task_gold += g
+                            reward_desc = gt or reward_desc
+                            _print(f"     [OK] 第{n+1}次抽奖: {gt or '-'} 金币+{g}")
+                        else:
+                            _print(f"     [x] 第{n+1}次抽奖彻底失败（已尝试 原tokenid/重滑块/新token 三种方式）")
             # 兼容旧版：task_done 直接返回 option.goods_title 金币
             if not task_gold:
                 option = done_data.get("option") or {}
