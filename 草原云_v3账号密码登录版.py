@@ -2,20 +2,37 @@
 # -*- coding: utf-8 -*-
 
 """
-草原云自动签到 + 每日阅读任务 账号密码版
+草原云自动签到 + 每日阅读任务 账号密码版  【第八期适配版】
 
 功能：
   1. 每日签到
-  2. 每日阅读任务（阅读打卡 + 自动完成）
+  2. 每日阅读任务（阅读打卡 + 自动完成 + 自动抽奖领金币）
   3. 查询金币余额
   4. PushPlus 推送
+
+第八期（2026-12-08 起，2027-01-04 结束）相对第七期的关键变化：
+  * 阅读活动 activity_id: 11106679 -> 11106724「阅读领红包第八期正式版」
+  * 签到活动 activity_id: 10609043 -> 10609053
+  * 奖励机制变了：task_done 不再直接发金币，而是返回 {"lottery":{"num":N}} 抽奖次数，
+    必须再调用 /api/aoslottery/ac_sub 抽奖，金币才真正到账。本脚本已补上这一步。
+  * 抽奖活动 id: baae103051104c234c7408「阅读得金币第八期正式版」(activity_id=10305110)
 
 环境变量：
   CYY               登陆账号，格式 "手机号#密码"，多个账号用 & 或换行分隔
   CYY_READ_SECONDS  阅读秒数，支持区间如 20,30 表示随机20-30秒，默认 3
   CYY_MAX_TASKS     最多完成任务数，0 表示全部，默认 0
   CYY_NO_SIGNIN     1 表示跳过签到，默认 0
+  CYY_NO_LOTTERY    1 表示跳过任务后的自动抽奖，默认 0
   PUSH_PLUS_TOKEN   PushPlus token，可选
+
+  ---- 活动 ID 换期时用下面变量覆盖，不用改代码 ----
+  CYY_ACTIVITY_ID       阅读活动 ID，默认 11106724（第八期）
+  CYY_SIGN_ACTIVITY_ID  签到活动 ID，默认 10609053（第八期）
+  CYY_LOTTERY_ID        抽奖活动 ID，默认 baae103051104c234c7408（第八期）
+  CYY_MODULE_ID         任务模块 ID，默认 41603
+  CYY_WITHDRAW_ID       兑现活动 ID，默认 13109571
+  CYY_WITHDRAW_RATE     金币兑现比例，默认 100（100 金币 = 1 元）
+  CYY_WITHDRAW          1 表示真正提交提现，默认 0（只查询不提交）
 
 依赖：
   pip install requests pycryptodome
@@ -101,6 +118,7 @@ CYY = parse_cyy(os.getenv("CYY", "") or _CYY_DEFAULT)
 
 PUSH_PLUS_TOKEN = os.getenv("PUSH_PLUS_TOKEN", "")
 
+
 def _parse_read_seconds(raw: str) -> Tuple[int, int]:
     """解析阅读秒数，支持 '20,30' 区间或 '3' 固定值"""
     raw = (raw or "3").strip()
@@ -127,8 +145,11 @@ def get_read_seconds() -> int:
     """根据 CYY_READ_SECONDS 区间返回随机阅读秒数"""
     lo, hi = CYY_READ_SECONDS
     return random.randint(lo, hi) if hi > lo else lo
+
+
 CYY_MAX_TASKS = int(os.getenv("CYY_MAX_TASKS", "0") or 0)
 CYY_NO_SIGNIN = os.getenv("CYY_NO_SIGNIN", "0") == "1"
+CYY_NO_LOTTERY = os.getenv("CYY_NO_LOTTERY", "0") == "1"
 
 REQUEST_TIMEOUT = 30
 
@@ -140,13 +161,17 @@ CYY_APP_ID = "nmgrb"
 CYY_APPKEY = "c17eb7a4cfa2d9fe5d1b4a078b017117"
 CYY_T_ID = "2433"
 # 活动 ID 每期会变，可用环境变量覆盖，不用改代码
-# 第七期（2026-10-20 起）：
-#   阅读 activity_id=11106679「阅读领红包第七期」-> _optionp_list 得 option_id=33070
-#   签到 activity_id=10609043「签到金币第七期」
+# 第八期（2026-12-08 起，2027-01-04 结束）：
+#   阅读 activity_id=11106724「阅读领红包第八期正式版」-> _optionp_list 得 option_id=34300
+#   签到 activity_id=10609053「签到金币第八期」
+#   抽奖 id=baae103051104c234c7408「阅读得金币第八期正式版」(activity_id=10305110)
 #   兑现 activity_id=13109571「金币兑现第七期」，rate=100（100 金币 = 1 元）
-CYY_ACTIVITY_ID = os.getenv("CYY_ACTIVITY_ID", "11106679")
+#   —— 若后台福利中心换期，用环境变量 CYY_ACTIVITY_ID / CYY_SIGN_ACTIVITY_ID /
+#      CYY_LOTTERY_ID / CYY_WITHDRAW_ID 覆盖即可。
+CYY_ACTIVITY_ID = os.getenv("CYY_ACTIVITY_ID", "11106724")
 CYY_MODULE_ID = os.getenv("CYY_MODULE_ID", "41603")
-CYY_SIGN_ACTIVITY_ID = int(os.getenv("CYY_SIGN_ACTIVITY_ID", "10609043"))
+CYY_SIGN_ACTIVITY_ID = int(os.getenv("CYY_SIGN_ACTIVITY_ID", "10609053"))
+CYY_LOTTERY_ID = os.getenv("CYY_LOTTERY_ID", "baae103051104c234c7408")
 CYY_WITHDRAW_ID = int(os.getenv("CYY_WITHDRAW_ID", "13109571"))
 CYY_WITHDRAW = os.getenv("CYY_WITHDRAW", "0") == "1"
 CYY_WITHDRAW_RATE = int(os.getenv("CYY_WITHDRAW_RATE", "100"))
@@ -162,6 +187,8 @@ OPTIONP_DETAIL_URL = f"{CYY_API_BASE}/api/aoslearnfoot/optionp_detail"
 TASK_LIST_URL = f"{CYY_API_BASE}/api/aosbasemodule/_task_list"
 TASK_CREATE_URL = f"{CYY_API_BASE}/api/aosbasemodule/task_create"
 TASK_DONE_URL = f"{CYY_API_BASE}/api/aosbasemodule/task_done"
+LOTTERY_TIMES_URL = f"{CYY_API_BASE}/api/aoslottery/ac_lottery_times"
+LOTTERY_SUB_URL = f"{CYY_API_BASE}/api/aoslottery/ac_sub"
 ADD_FOOTPRINT_URL = f"{CYY_BASE}/fcpublic/Memberfootprint/addfootprint"
 COMPLETE_READING_URL = f"{CYY_BASE}/fcpublic/yundian/complateReading"
 CAPTCHA_GET_URL = f"{CYY_API_BASE}/api/basemodule/_captcha_get"
@@ -169,12 +196,12 @@ CAPTCHA_CHECK_URL = f"{CYY_API_BASE}/api/basemodule/_captcha_check"
 CAPTCHA_VERIFY_URL = f"{CYY_API_BASE}/api/aosbasemodule/intelverifcode_check"
 
 CYY_USER_AGENT = (
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) TMAppName/caoyuanyun "
     "TMAppName/caoyuanyun tm_language/zh-cn"
 )
 
-CYY_APP_USER_AGENT = "TMProject/4.7.0 (iPhone; iOS 17.0; Scale/3.00)"
+CYY_APP_USER_AGENT = "TMProject/4.7.6 (iPhone; iOS 16.0; Scale/3.00)"
 
 # 滑块验证码 AES 密钥（config pro，逆向自前端 yundian-slide-captcha）
 CAPTCHA_AES_KEY = "7Pf0cfZPHy1L7PS2PfCfP8r2BGi461LG".encode()
@@ -219,10 +246,15 @@ def safe_data(resp: Dict[str, Any]) -> Dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def gen_device_token() -> str:
+    """生成 device_token：13 位毫秒时间戳 + 6 位随机数（与抓包一致）"""
+    return str(int(time.time() * 1000)) + str(random.randint(100000, 999999))
+
+
 def log_title() -> None:
     _print()
     _print("╔" + "═" * 50 + "╗")
-    _print("║ 🌾 草原云自动签到账号密码版               ║")
+    _print("║ 🌾 草原云自动签到·第八期版                  ║")
     _print(f"║ 🕒 启动时间: {now_text():<32}║")
     _print(f"║ 🔢 账号数量: {len(CYY):<34}║")
     _print("╚" + "═" * 50 + "╝")
@@ -237,7 +269,6 @@ def log_account_header(index: int, total: int, account: str) -> None:
 
 
 # ── TransCode 加密/解密（逆向自 transcode.js）──
-
 
 def _md5(text: str) -> str:
     """hex_md5 等价"""
@@ -315,7 +346,6 @@ class TransCode:
 
 # ── PushPlus 推送 ──
 
-
 def send_pushplus(title: str, content: str) -> None:
     if not PUSH_PLUS_TOKEN:
         _print("⚠️ [PushPlus] 未配置 PUSH_PLUS_TOKEN，跳过推送")
@@ -338,7 +368,6 @@ def send_pushplus(title: str, content: str) -> None:
 
 
 # ── 登录 ──
-
 
 def _gen_device_num() -> str:
     """生成设备编号（16位hex）"""
@@ -487,7 +516,6 @@ def login_by_password(
 
 
 # ── iyunxh 平台签名工具 ──
-
 
 def md5(text: str) -> str:
     return hashlib.md5(text.encode("utf-8")).hexdigest()
@@ -642,7 +670,6 @@ def iyunxh_headers(
 
 # ── API 调用 ──
 
-
 def api_get(account: str, url: str, headers: Dict[str, str]) -> Dict[str, Any]:
     response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
     try:
@@ -732,12 +759,40 @@ def task_done(
     headers: Dict[str, str],
     task_record_id: str,
     afs_tokenid: str = "",
+    device_token: str = "",
 ) -> Dict[str, Any]:
     return api_post(account, TASK_DONE_URL, headers, {
         "task_record_id": task_record_id,
         "collect_info": "",
         "afs_tokenid": afs_tokenid,
-        "device_token": "",
+        "device_token": device_token,
+    })
+
+
+def lottery_times(account: str, headers: Dict[str, str], lottery_id: str) -> Dict[str, Any]:
+    """查询抽奖剩余次数（GET /api/aoslottery/ac_lottery_times?id=xxx）"""
+    url = f"{LOTTERY_TIMES_URL}?{urlencode({'id': lottery_id})}"
+    return api_get(account, url, headers)
+
+
+def lottery_draw(
+    account: str,
+    headers: Dict[str, str],
+    lottery_id: str,
+    afs_tokenid: str,
+    device_token: str,
+) -> Dict[str, Any]:
+    """抽奖（POST /api/aoslottery/ac_sub），返回金币奖品。
+    注意 afs_tokenid 与本次 task_done 共用同一枚（每个 access_token 仅一枚滑块）。"""
+    return api_post(account, LOTTERY_SUB_URL, headers, {
+        "id": lottery_id,
+        "verif_uuid": "",
+        "verif_code": "",
+        "afs_tokenid": afs_tokenid,
+        "collect_info": "",
+        "longitude": 0,
+        "latitude": 0,
+        "device_token": device_token,
     })
 
 
@@ -845,7 +900,6 @@ def simulate_read(rule: Any, app_user_token: str, member_id: int, read_seconds: 
 
 # ── 滑块验证码 ──
 
-
 def pure_aes_cbc_encrypt(plaintext: bytes) -> bytes:
     """纯 python AES-256-CBC（无 pycryptodome 时兜底，兼容 CryptoJS）"""
     SBOX = [
@@ -926,10 +980,11 @@ def pure_aes_cbc_encrypt(plaintext: bytes) -> bytes:
     return out
 
 
-def solve_captcha(account: str, headers: Dict[str, str]) -> str:
+def solve_captcha(account: str, headers: Dict[str, str], referer: str = "") -> str:
     """自动滑块验证码求解：返回 afs_tokenid
     逆向自前端 yundian-slide-captcha 组件：
       _captcha_get -> 拼图缺口识别 -> _captcha_check -> intelverifcode_check
+    referer 第八期需带 pass_id / activity_id，由调用方传入。
     """
     if not HAS_PIL:
         raise RuntimeError("需要 pillow/numpy 才能自动求解滑块(pip install pillow numpy)")
@@ -991,7 +1046,7 @@ def solve_captcha(account: str, headers: Dict[str, str]) -> str:
             track.append({"x": target_x, "y": 0, "time": 100})
         return track
 
-    referer = CYY_H5_DOMAIN + "/module-study/pass-detail/pass-detail"
+    referer = referer or (CYY_H5_DOMAIN + "/module-study/pass-detail/pass-detail")
     now = int(time.time())
     params = {"once": _captcha_random_string(10), "referer": referer,
               "timestamp": now, "type": "1"}
@@ -1075,11 +1130,7 @@ def _pkg_price(pkg: Dict[str, Any]) -> float:
 
 
 def do_withdraw(account: str, headers: Dict[str, str], gold: int) -> str:
-    """金币兑现。CYY_WITHDRAW=1 才真正提交，默认只报能兑多少。
-
-    链路：GET _withdrawal_package_show/{aid}.json -> 滑块拿 afs_tokenid
-          -> POST /aosbasemodule/withdrawal_sub {activity_id, package_id, price, afs_tokenid}
-    """
+    """金币兑现。CYY_WITHDRAW=1 才真正提交，默认只报能兑多少。"""
     packages = get_withdraw_packages()
     if not packages:
         return "套餐列表为空"
@@ -1134,7 +1185,6 @@ def do_withdraw(account: str, headers: Dict[str, str], gold: int) -> str:
 
 # ── 业务逻辑 ──
 
-
 def do_signin(account: str, headers: Dict[str, str]) -> str:
     if CYY_NO_SIGNIN:
         _print("⏭️ [签到] 已配置 CYY_NO_SIGNIN=1，跳过签到")
@@ -1165,12 +1215,24 @@ def do_signin(account: str, headers: Dict[str, str]) -> str:
     return msg
 
 
+def _gold_from_prize(goods_title: Any, value: Any = "") -> int:
+    """从奖品文案/数值里提取金币数：'金币:2' / value='2'"""
+    m = re.search(r"金币[:：]?\s*(\d+)", str(goods_title or ""))
+    if m:
+        return int(m.group(1))
+    try:
+        return int(float(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def do_tasks(
     account: str,
     app_user_token: str,
     access_api_dt: str,
     headers: Dict[str, str],
     member_id: int,
+    device_token: str,
 ) -> str:
     opt_resp = get_optionp_list(account, headers)
     if opt_resp.get("code") not in ("0", 0):
@@ -1185,6 +1247,9 @@ def do_tasks(
     opt = opts[0]
     opt_id = opt.get("id")
     module_id = opt.get("m_id") or CYY_MODULE_ID
+    # 第八期 referer 带 pass_id / activity_id，与抓包一致
+    pass_referer = (f"{CYY_H5_DOMAIN}/module-study/pass-detail/pass-detail"
+                    f"?pass_id={opt_id}&activity_id={CYY_ACTIVITY_ID}")
     _print(f"🎯 [任务] 任务活动: {opt.get('title')} "
           f"(option_id={opt_id}, 任务数={opt.get('task_num')})")
 
@@ -1279,7 +1344,7 @@ def do_tasks(
             continue
 
         try:
-            tokenid = solve_captcha(account, fresh_headers)
+            tokenid = solve_captcha(account, fresh_headers, pass_referer)
         except Exception as exc:
             _print(f"⚠️ [任务] 自动破解失败: {exc}")
             tokenid = ""
@@ -1288,25 +1353,63 @@ def do_tasks(
             _print("⚠️ [任务] 自动验证失败, 跳过该任务")
             continue
 
-        done_resp = task_done(account, fresh_headers, record_id, tokenid)
+        done_resp = task_done(account, fresh_headers, record_id, tokenid, device_token)
         if done_resp.get("code") in ("0", 0):
             done_data = safe_data(done_resp)
-            option = done_data.get("option") or {}
-            goods_title = option.get("goods_title") or ""
-            # 从 goods_title 提取金币数，格式如 "金币:5" / "金币:10"
-            gold_match = re.search(r"金币[:：]?\s*(\d+)", goods_title)
-            task_gold = int(gold_match.group(1)) if gold_match else 0
+            task_gold = 0
+            reward_desc = ""
+
+            # 第八期：task_done 返回 {"lottery":{"id":...,"num":N}}，需再抽奖金币才到账
+            lottery = done_data.get("lottery") or {}
+            lottery_id = lottery.get("id") or CYY_LOTTERY_ID
+            lottery_num = lottery.get("num") or 0
+            if lottery_id and int(lottery_num) > 0:
+                if CYY_NO_LOTTERY:
+                    _print(f"  ⏭️ 获得 {lottery_num} 次抽奖机会（已配置 CYY_NO_LOTTERY=1，跳过抽奖）")
+                    reward_desc = f"{lottery.get('title') or '抽奖'} x{lottery_num}（未抽）"
+                else:
+                    _print(f"  [*] 获得 {lottery_num} 次抽奖机会，开始抽奖领金币 ...")
+                    try:
+                        times = lottery_times(account, fresh_headers, lottery_id)
+                        if times.get("code") in ("0", 0):
+                            td = safe_data(times)
+                            _print(f"     抽奖次数: all_remain={td.get('all_remain')} "
+                                   f"day_remain={td.get('day_remain')}")
+                    except Exception as exc:
+                        _print(f"     抽奖次数查询失败(可忽略): {exc}")
+                    for n in range(int(lottery_num)):
+                        try:
+                            draw_resp = lottery_draw(
+                                account, fresh_headers, lottery_id, tokenid, device_token)
+                            draw_data = safe_data(draw_resp)
+                            if draw_resp.get("code") in ("0", 0):
+                                gt = draw_data.get("goods_title") or draw_data.get("title") or ""
+                                g = _gold_from_prize(gt, draw_data.get("value"))
+                                task_gold += g
+                                reward_desc = gt or reward_desc
+                                _print(f"     [OK] 第{n+1}次抽奖: {gt or '-'} 金币+{g}")
+                            else:
+                                _print(f"     第{n+1}次抽奖失败: "
+                                       f"{draw_resp.get('msg') or json_preview(draw_resp, 200)}")
+                        except Exception as exc:
+                            _print(f"     第{n+1}次抽奖异常: {exc}")
+            # 兼容旧版：task_done 直接返回 option.goods_title 金币
+            if not task_gold:
+                option = done_data.get("option") or {}
+                goods_title = option.get("goods_title") or ""
+                task_gold = _gold_from_prize(goods_title)
+                reward_desc = reward_desc or goods_title or option.get("title") or ""
+
             total_gold += task_gold
-            reward_desc = goods_title or option.get("title") or "-"
             if task_gold:
-                _print(f"  [OK] 完成任务! 奖励: {reward_desc} 金币+{task_gold}")
+                _print(f"  [OK] 完成任务! 奖励: {reward_desc or '-'} 金币+{task_gold}")
             else:
-                _print(f"  [OK] 完成任务! 奖励: {reward_desc}")
+                _print(f"  [OK] 完成任务! 奖励: {reward_desc or '-'}")
             done_count += 1
         else:
             _print(f"⚠️ [任务] 任务完成失败: {done_resp.get('msg') or json_preview(done_resp, 300)}")
 
-    _print(f"\n✅ [任务] 完成 {done_count}/{min(limit, len(undone))} 个任务, 获得金币 {total_gold}")
+    _print(f"\n✅ [任务] 完成 {done_count}/{min(limit, len(undone))} 个任务, 抽奖获得金币 {total_gold}")
 
     # 闭环校验：接口返回成功 != 服务端真记账。
     # 活动换期后旧 activity_id 会「壳还在、任务空」，task_done 照样返回 0，
@@ -1332,11 +1435,10 @@ def do_tasks(
         except Exception as exc:
             _print(f"   复核失败(可忽略): {exc}")
 
-    return f"完成 {done_count} 个任务, 获得金币 {total_gold}"
+    return f"完成 {done_count} 个任务, 抽奖获得金币 {total_gold}"
 
 
 # ── 主流程 ──
-
 
 def run_account(index: int, total: int, account_str: str) -> Dict[str, Any]:
     parts = account_str.split("#", 1)
@@ -1367,6 +1469,7 @@ def run_account(index: int, total: int, account_str: str) -> Dict[str, Any]:
 
     result["token"] = mask(token)
     member_id = extract_member_id(raw_login)
+    device_token = gen_device_token()  # 每个账号一个 device_token，全程复用
 
     try:
         access_api_dt = fetch_device_dt(account)
@@ -1374,7 +1477,7 @@ def run_account(index: int, total: int, account_str: str) -> Dict[str, Any]:
         headers = iyunxh_headers(access_token, user_id, access_api_dt)
 
         result["signMsg"] = do_signin(account, headers)
-        result["tasksMsg"] = do_tasks(account, token, access_api_dt, headers, member_id)
+        result["tasksMsg"] = do_tasks(account, token, access_api_dt, headers, member_id, device_token)
 
         gold = get_gold(account, headers)
         result["goldMsg"] = str(gold)
@@ -1400,7 +1503,7 @@ def build_notify(results: List[Dict[str, Any]]) -> str:
     success_count = sum(1 for item in results if item and item["success"])
     fail_count = len(results) - success_count
 
-    content = f"""## 草原云自动签到 + 每日阅读任务
+    content = f"""## 草原云自动签到 + 阅读任务（第八期）
 
 **执行时间:** {now_text()}
 **账号数量:** {len(results)}
@@ -1430,7 +1533,7 @@ def build_notify(results: List[Dict[str, Any]]) -> str:
                 content += f'```\n{res["error"]}\n```\n\n'
             content += '---\n\n'
 
-    content += f'### � 总计\n\n**共 {len(results)} 个账号，成功 {success_count} 个，失败 {fail_count} 个**'
+    content += f'### 📊 总计\n\n**共 {len(results)} 个账号，成功 {success_count} 个，失败 {fail_count} 个**'
 
     return content
 
@@ -1478,10 +1581,10 @@ def main() -> None:
     _print(f"║ 🕒 结束时间: {now_text():<32}║")
     _print("╚" + "═" * 50 + "╝")
 
-    send_pushplus("🌾 草原云任务完成", build_notify(results))
+    send_pushplus("🌾 草原云任务完成（第八期）", build_notify(results))
 
 
 if __name__ == "__main__":
     main()
 
-# === 脚本来自于 http://ql.xmox.cn 脚本库 ===
+# === 基于 ql.xmox.cn 脚本库脚本，按 2026-12-09 抓包适配第八期 ===
